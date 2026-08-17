@@ -5648,6 +5648,7 @@ function toggleManualInput() {
 
 let qrCodeCheckInterval = null;
 let qrCodeSessionId = null;
+let qrVerificationShown = false; // 手机验证提示是否已显示（轮询期间避免重复弹出）
 
 // 显示扫码登录模态框
 function showQRCodeLogin() {
@@ -5687,6 +5688,7 @@ async function generateQRCode() {
         const data = await response.json();
         if (data.success) {
         qrCodeSessionId = data.session_id;
+        qrVerificationShown = false;
         showQRCodeImage(data.qr_code_url);
         startQRCodeCheck();
         } else {
@@ -5790,7 +5792,11 @@ async function checkQRCodeStatus() {
         case 'verification_required':
             document.getElementById('statusText').textContent = '需要手机验证';
             document.getElementById('statusSpinner').style.display = 'none';
-            clearQRCodeCheck();
+            // 关键：不要停止轮询！验证完成后后端会自动完成登录
+            // 首次进入验证状态时，自动在服务器上弹出验证窗口
+            if (!qrVerificationShown && !data.capture_running) {
+            startVerificationCapture();
+            }
             showVerificationRequired(data);
             break;
         }
@@ -5802,6 +5808,10 @@ async function checkQRCodeStatus() {
 
 // 显示需要验证的提示
 function showVerificationRequired(data) {
+    // 已显示过验证提示则不再重复显示（轮询期间会多次返回此状态）
+    if (qrVerificationShown) return;
+    qrVerificationShown = true;
+
     if (data.verification_url) {
     // 隐藏二维码区域
     document.getElementById('qrCodeContainer').style.display = 'none';
@@ -5819,20 +5829,32 @@ function showVerificationRequired(data) {
             <strong>检测到账号存在风控，需要进行手机验证才能完成登录</strong>
         </div>
         <div class="mb-4">
-            <p class="text-muted mb-3">请点击下方按钮，在新窗口中完成手机验证：</p>
-            <a href="${data.verification_url}" target="_blank" class="btn btn-warning btn-lg">
-            <i class="bi bi-phone me-2"></i>
-            打开手机验证页面
-            </a>
+            <p class="text-muted mb-3">系统正在你的电脑上弹出验证窗口，请在弹出的浏览器窗口中完成手机验证：</p>
+            <button class="btn btn-primary btn-lg" onclick="startVerificationCapture()">
+            <i class="bi bi-display me-2"></i>
+            重新弹出验证窗口
+            </button>
+            <div class="mt-3">
+            <small class="text-muted">
+                如果窗口没有弹出，请点击
+                <a href="${data.verification_url}" target="_blank">这里手动打开验证页面</a>
+            </small>
+            </div>
         </div>
         <div class="alert alert-info border-0">
             <i class="bi bi-lightbulb me-2"></i>
             <small>
             <strong>验证步骤：</strong><br>
-            1. 点击上方按钮打开验证页面<br>
-            2. 按照页面提示完成手机验证<br>
-            3. 验证完成后，重新扫码登录
+            1. 在弹出的浏览器窗口中完成手机验证<br>
+            2. 验证完成后，请回到本页面，登录将自动完成<br>
+            3. 如果页面没有自动完成，请点击下方按钮手动检查
             </small>
+        </div>
+        <div class="mt-3">
+            <button class="btn btn-success" onclick="checkQRCodeStatus()">
+            <i class="bi bi-check-circle me-2"></i>
+            已完成验证，立即检查登录状态
+            </button>
         </div>
         </div>
     `;
@@ -5850,6 +5872,34 @@ function showVerificationRequired(data) {
 
     // 显示Toast提示
     showToast('账号需要手机验证，请按照提示完成验证', 'warning');
+    }
+}
+
+// 启动服务器上的验证窗口（Playwright 有头浏览器，验证后自动捕获Cookie）
+async function startVerificationCapture() {
+    if (!qrCodeSessionId) return;
+    const statusText = document.getElementById('statusText');
+    if (statusText) statusText.textContent = '正在弹出验证窗口...';
+
+    try {
+    const response = await fetch(`${apiBase}/qr-login/verify-capture/${qrCodeSessionId}`, {
+        method: 'POST',
+        headers: {
+        'Authorization': `Bearer ${authToken}`
+        }
+    });
+    const data = await response.json();
+    if (data.success) {
+        if (statusText) statusText.textContent = '请在弹出的浏览器窗口中完成手机验证...';
+        showToast('验证窗口已弹出，请完成手机验证', 'info');
+    } else {
+        if (statusText) statusText.textContent = '验证窗口启动失败，请手动打开验证页面';
+        showToast('验证窗口启动失败: ' + (data.message || '未知错误'), 'danger');
+    }
+    } catch (error) {
+    console.error('启动验证窗口失败:', error);
+    if (statusText) statusText.textContent = '验证窗口启动失败，请手动打开验证页面';
+    showToast('验证窗口启动失败，请手动打开验证页面', 'danger');
     }
 }
 
@@ -5882,6 +5932,7 @@ function clearQRCodeCheck() {
     qrCodeCheckInterval = null;
     }
     qrCodeSessionId = null;
+    qrVerificationShown = false;
 }
 
 // 刷新二维码

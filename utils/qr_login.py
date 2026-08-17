@@ -57,6 +57,8 @@ class QRLoginSession:
         self.expire_time = 300  # 5分钟过期
         self.params = {}  # 存储登录参数
         self.verification_url = None  # 风控验证URL
+        self.capture_running = False  # 验证窗口捕获任务是否运行中
+        self.capture_error = None  # 验证窗口捕获错误信息
 
     def is_expired(self) -> bool:
         """检查是否过期"""
@@ -282,16 +284,23 @@ class QRLoginManager:
                             is True
                         ):
                             # 账号被风控，需要手机验证
-                            session.status = 'verification_required'
-                            iframe_url = (
-                                resp.json()
-                                .get("content", {})
-                                .get("data", {})
-                                .get("iframeRedirectUrl")
-                            )
-                            session.verification_url = iframe_url
-                            logger.warning(f"账号被风控，需要手机验证: {session_id}, URL: {iframe_url}")
-                            break
+                            # 首次检测到风控时记录验证URL并标记状态
+                            if session.status != 'verification_required':
+                                session.status = 'verification_required'
+                                iframe_url = (
+                                    resp.json()
+                                    .get("content", {})
+                                    .get("data", {})
+                                    .get("iframeRedirectUrl")
+                                )
+                                session.verification_url = iframe_url
+                                logger.warning(f"账号被风控，需要手机验证: {session_id}, URL: {iframe_url}")
+                            # 标记状态后继续轮询：
+                            # 闲鱼风控会立即作废二维码（EXPIRED），但登录
+                            # 将通过"浏览器验证窗口捕获Cookie"完成，见
+                            # start_verification_capture()
+                            await asyncio.sleep(0.8)
+                            continue
                         else:
                             # 登录成功
                             session.status = 'success'
@@ -310,6 +319,12 @@ class QRLoginManager:
                         continue
 
                     elif qrcode_status == "EXPIRED":
+                        if session.status == 'verification_required':
+                            # 风控触发后闲鱼会立即作废二维码（正常现象），
+                            # 登录将通过"浏览器验证窗口捕获Cookie"方式完成，
+                            # 因此保持 verification_required 状态等待用户验证
+                            logger.info(f"二维码已被闲鱼作废（风控后正常现象），等待用户在验证窗口完成验证: {session_id}")
+                            break
                         # 二维码已过期
                         session.status = 'expired'
                         logger.info(f"二维码已过期: {session_id}")
@@ -321,6 +336,10 @@ class QRLoginManager:
                             session.status = 'scanned'
                             logger.info(f"二维码已扫描，等待确认: {session_id}")
                     else:
+                        if session.status == 'verification_required':
+                            # 验证阶段可能出现未知状态，继续等待验证完成
+                            await asyncio.sleep(0.8)
+                            continue
                         # 用户取消确认
                         session.status = 'cancelled'
                         logger.info(f"用户取消登录: {session_id}")
@@ -348,7 +367,8 @@ class QRLoginManager:
         if not session:
             return {'status': 'not_found'}
 
-        if session.is_expired() and session.status != 'success':
+        # 验证窗口捕获期间不过期，给用户留出完成验证的时间
+        if session.is_expired() and session.status != 'success' and not session.capture_running:
             session.status = 'expired'
 
         result = {
@@ -360,6 +380,10 @@ class QRLoginManager:
         if session.status == 'verification_required' and session.verification_url:
             result['verification_url'] = session.verification_url
             result['message'] = '账号被风控，需要手机验证'
+            if session.capture_running:
+                result['capture_running'] = True
+            if session.capture_error:
+                result['capture_error'] = session.capture_error
 
         # 如果登录成功，返回Cookie信息
         if session.status == 'success' and session.cookies and session.unb:
@@ -367,6 +391,114 @@ class QRLoginManager:
             result['unb'] = session.unb
 
         return result
+
+    async def start_verification_capture(self, session_id: str) -> Dict[str, Any]:
+        """启动风控验证窗口（服务器上弹出浏览器，验证后捕获登录Cookie）
+
+        风控场景下，闲鱼在触发手机验证后会将二维码作废（EXPIRED），
+        服务端继续轮询 query.do 无法再拿到登录结果。
+        因此改为：在服务器本机用 Playwright 打开有头浏览器加载验证页面，
+        用户在弹出的窗口中完成手机验证后，直接从该浏览器上下文捕获
+        登录Cookie（unb 等），从而完成登录。
+        """
+        session = self.sessions.get(session_id)
+        if not session:
+            return {'success': False, 'message': '会话不存在或已过期'}
+        if session.status != 'verification_required':
+            return {'success': False, 'message': f'会话状态不正确: {session.status}'}
+        if not session.verification_url:
+            return {'success': False, 'message': '缺少验证URL'}
+        if session.capture_running:
+            return {'success': True, 'message': '验证窗口已在运行中'}
+
+        session.capture_running = True
+        session.capture_error = None
+        asyncio.create_task(self._run_verification_capture(session))
+        return {'success': True, 'message': '验证窗口已启动'}
+
+    async def _run_verification_capture(self, session: QRLoginSession):
+        """执行验证窗口捕获（后台任务）"""
+        browser = None
+        try:
+            from playwright.async_api import async_playwright
+
+            logger.info(f"启动风控验证窗口: {session.session_id}")
+            async with async_playwright() as p:
+                # 有头浏览器：用户需要在该窗口内完成手机验证
+                browser = await p.chromium.launch(headless=False)
+                context = await browser.new_context(
+                    user_agent=self.headers.get('User-Agent'),
+                    locale='zh-CN',
+                    viewport={'width': 1280, 'height': 800},
+                )
+
+                # 注入扫码会话已获得的Cookie（m_h5_tk等），提高验证页兼容性
+                seed_cookies = []
+                for k, v in session.cookies.items():
+                    seed_cookies.append({
+                        'name': k,
+                        'value': v,
+                        'domain': '.goofish.com',
+                        'path': '/',
+                    })
+                if seed_cookies:
+                    try:
+                        await context.add_cookies(seed_cookies)
+                    except Exception as e:
+                        logger.warning(f"注入种子Cookie失败: {e}")
+
+                page = await context.new_page()
+                try:
+                    await page.goto(session.verification_url, wait_until='domcontentloaded', timeout=60000)
+                except Exception as e:
+                    logger.warning(f"验证页面加载异常（可能仍在跳转）: {e}")
+
+                # 等待用户完成手机验证，轮询Cookie直到出现 unb（登录成功标志）
+                start_time = time.time()
+                max_wait = 300  # 5分钟
+                success = False
+                while time.time() - start_time < max_wait:
+                    if page.is_closed():
+                        logger.warning(f"验证窗口被用户关闭: {session.session_id}")
+                        break
+                    try:
+                        cookies = await context.cookies()
+                        cookie_map = {c['name']: c['value'] for c in cookies}
+                        if 'unb' in cookie_map and cookie_map.get('unb'):
+                            # 登录成功：捕获全部Cookie
+                            session.cookies.clear()
+                            for c in cookies:
+                                session.cookies[c['name']] = c['value']
+                            session.unb = cookie_map.get('unb')
+                            session.status = 'success'
+                            session.capture_running = False
+                            logger.info(
+                                f"手机验证完成，登录成功: {session.session_id}, "
+                                f"UNB: {session.unb}, 共捕获 {len(cookies)} 个Cookie"
+                            )
+                            success = True
+                            break
+                    except Exception as e:
+                        logger.warning(f"轮询验证窗口Cookie异常: {e}")
+                    await asyncio.sleep(1)
+
+                if not success:
+                    session.capture_running = False
+                    session.capture_error = '验证超时或窗口被关闭，请重试'
+                    logger.warning(f"验证窗口捕获未完成: {session.session_id}")
+
+        except Exception as e:
+            logger.error(f"验证窗口捕获异常: {session.session_id}, {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            session.capture_running = False
+            session.capture_error = str(e)
+        finally:
+            if browser:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     def cleanup_expired_sessions(self):
         """清理过期会话"""

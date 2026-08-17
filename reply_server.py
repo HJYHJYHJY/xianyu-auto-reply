@@ -1026,6 +1026,26 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
         return {'status': 'error', 'message': str(e)}
 
 
+@app.post("/qr-login/verify-capture/{session_id}")
+async def start_qr_verify_capture(session_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """风控验证：在服务器上弹出浏览器窗口，验证完成后自动捕获登录Cookie"""
+    try:
+        log_with_user('info', f"请求启动风控验证窗口: {session_id}", current_user)
+
+        result = await qr_login_manager.start_verification_capture(session_id)
+
+        if result['success']:
+            log_with_user('info', f"风控验证窗口已启动: {session_id}", current_user)
+        else:
+            log_with_user('warning', f"风控验证窗口启动失败: {session_id}, {result.get('message', '未知错误')}", current_user)
+
+        return result
+
+    except Exception as e:
+        log_with_user('error', f"启动风控验证窗口异常: {str(e)}", current_user)
+        return {'success': False, 'message': f'启动验证窗口失败: {str(e)}'}
+
+
 async def process_qr_login_cookies(cookies: str, unb: str, current_user: Dict[str, Any]) -> Dict[str, Any]:
     """处理扫码登录获取的Cookie"""
     try:
