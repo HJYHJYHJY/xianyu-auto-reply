@@ -43,6 +43,35 @@ logger.add(
     enqueue=True
 )
 
+# 记录每个账号最近一次的x5sec惩罚URL（供手动验证兜底方案使用）
+X5SEC_PUNISH_URLS: dict = {}
+
+# 是否启用x5sec自动拖动滑块（默认开启）。
+# 配合干净Chrome+CDP连接使用：浏览器无自动化指纹，自动拖动可通过验证。
+# 需要关闭时设置环境变量 AUTO_X5SEC_DRAG=0。
+AUTO_X5SEC_DRAG = os.getenv('AUTO_X5SEC_DRAG', '1') == '1'
+
+# 是否在检测到x5sec风控时自动打开验证浏览器（默认开启）。
+# 使用"干净Chrome + CDP连接"（无自动化指纹），自动拖动失败时可在窗口中
+# 手动完成（Cookie自动捕获，无需粘贴）。关闭时设置环境变量 X5SEC_AUTO_POPUP=0，
+# 此时验证需在用户自己浏览器完成并手动粘贴x5sec Cookie。
+X5SEC_AUTO_POPUP = os.getenv('X5SEC_AUTO_POPUP', '1') == '1'
+
+# 是否优先使用"专用Chrome"完成验证（默认开启）。
+# 说明：新版Chrome(136+)出于安全原因，默认profile下会忽略 --remote-debugging-port，
+# 无法直接连接用户正在运行的Chrome。因此采用业界标准方案：
+#   将用户自己的Chrome配置（profile）复制一份为"专用Chrome"（固定目录+固定调试端口），
+#   其浏览器身份与用户日常浏览器一致（Cookie、设备指纹历史相同），x5sec验证可通过，
+#   且系统能通过CDP自动完成验证并捕获Cookie（全自动，无需手动粘贴）。
+# 关闭时设置环境变量 X5SEC_USE_USER_CHROME=0（回退到手动粘贴验证）。
+X5SEC_USE_USER_CHROME = os.getenv('X5SEC_USE_USER_CHROME', '1') == '1'
+# 专用Chrome的CDP调试端口
+X5SEC_CDP_PORT = int(os.getenv('X5SEC_CDP_PORT', '9222'))
+# 专用Chrome的profile目录（由"复制用户Chrome配置"生成）
+X5SEC_CHROME_PROFILE = os.getenv(
+    'X5SEC_CHROME_PROFILE',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chrome_profile'))
+
 class XianyuLive:
     def _safe_str(self, e):
         """安全地将异常转换为字符串"""
@@ -106,7 +135,11 @@ class XianyuLive:
         # 自动确认发货防重复机制
         self.confirmed_orders = {}  # 记录已确认发货的订单，防止重复确认
         self.order_confirm_cooldown = 600  # 10分钟内不重复确认同一订单
-        
+
+        # x5sec 滑块验证状态（mtop接口风控惩罚恢复）
+        self._x5sec_solving = False       # 滑块验证窗口是否正在运行
+        self._x5sec_cooldown_until = 0    # 滑块验证冷却时间，避免频繁弹窗
+        self._x5sec_pending = False       # 是否已检测到风控惩罚等待处理
 
         self.session = None  # 用于API调用的aiohttp session
 
@@ -304,8 +337,13 @@ class XianyuLive:
 
 
 
-    async def refresh_token(self):
-        """刷新token"""
+    async def refresh_token(self, allow_x5sec: bool = True):
+        """刷新token
+
+        Args:
+            allow_x5sec: 是否允许在检测到x5sec风控惩罚时弹出滑块验证窗口
+                          （内部重试时传False，避免递归弹窗）
+        """
         try:
             logger.info(f"【{self.cookie_id}】开始刷新token...")
             params = {
@@ -374,7 +412,45 @@ class XianyuLive:
                                 self.last_token_refresh_time = time.time()
                                 logger.info(f"【{self.cookie_id}】Token刷新成功")
                                 return new_token
-                            
+
+                        # 检测x5sec风控惩罚（FAIL_SYS_USER_VALIDATE / RGV587_ERROR）
+                        ret_joined = ' '.join(str(r) for r in ret_value)
+                        if allow_x5sec and ('FAIL_SYS_USER_VALIDATE' in ret_joined or 'RGV587_ERROR' in ret_joined):
+                            # 冷却期内：已有待处理的滑块验证，直接返回，避免每5秒重复弹窗和刷屏
+                            if self._x5sec_pending and time.time() < self._x5sec_cooldown_until:
+                                return None
+                            punish_url = None
+                            data_obj = res_json.get('data')
+                            if isinstance(data_obj, dict):
+                                punish_url = data_obj.get('url')
+                            if punish_url and 'x5sec' in punish_url.lower():
+                                self._x5sec_pending = True
+                                # 记录惩罚URL，供管理界面手动验证兜底使用
+                                X5SEC_PUNISH_URLS[self.cookie_id] = punish_url
+                                if X5SEC_AUTO_POPUP:
+                                    # 自动弹出滑块窗口（默认关闭，需环境变量 X5SEC_AUTO_POPUP=1）
+                                    logger.warning(f"【{self.cookie_id}】检测到x5sec风控惩罚，弹出滑块验证窗口")
+                                    solved = await self._solve_x5sec_slider(punish_url)
+                                    if solved:
+                                        self._x5sec_pending = False
+                                        logger.info(f"【{self.cookie_id}】滑块验证完成，重试刷新token")
+                                        return await self.refresh_token(allow_x5sec=False)
+                                    logger.error(f"【{self.cookie_id}】滑块验证未完成，Token刷新失败: {res_json}")
+                                    await self.send_token_refresh_notification(
+                                        "Token刷新失败（x5sec风控，滑块验证未完成）", "token_refresh_failed")
+                                    return None
+                                else:
+                                    # 不弹窗：请用户在自己浏览器中完成验证后手动粘贴x5sec Cookie
+                                    logger.warning(
+                                        f"【{self.cookie_id}】x5sec风控惩罚（自动弹窗已关闭）。"
+                                        f"请在管理界面【账号管理 → 🛡️风控验证】打开验证链接，"
+                                        f"在你自己的浏览器完成验证后粘贴x5sec Cookie")
+                                    await self.send_token_refresh_notification(
+                                        "Token刷新失败（x5sec风控）：请在管理界面手动完成滑块验证并粘贴x5sec Cookie",
+                                        "token_refresh_failed")
+                                    return None
+                            logger.warning(f"【{self.cookie_id}】检测到风控惩罚但无滑块URL: {res_json}")
+
                     logger.error(f"【{self.cookie_id}】Token刷新失败: {res_json}")
                     # 发送Token刷新失败通知
                     await self.send_token_refresh_notification(f"Token刷新失败: {res_json}", "token_refresh_failed")
@@ -384,6 +460,920 @@ class XianyuLive:
             logger.error(f"Token刷新异常: {self._safe_str(e)}")
             # 发送Token刷新异常通知
             await self.send_token_refresh_notification(f"Token刷新异常: {str(e)}", "token_refresh_exception")
+            return None
+
+    async def _solve_x5sec_slider(self, punish_url: str) -> bool:
+        """通过浏览器手动完成x5sec滑块验证，并捕获x5sec Cookie
+
+        当mtop接口返回 FAIL_SYS_USER_VALIDATE（含RGV587_ERROR::SM惩罚）时调用：
+        1. 在服务器上弹出有头浏览器窗口（注入账号Cookie）加载滑块验证页
+        2. 用户手动拖动滑块完成验证
+        3. 验证通过后浏览器会写入 x5sec Cookie，将其捕获并更新到账号Cookie
+        4. 返回True表示验证完成，调用方会重试刷新token
+
+        Returns:
+            bool: 滑块验证是否成功完成
+        """
+        if self._x5sec_solving:
+            logger.warning(f"【{self.cookie_id}】滑块验证窗口已在运行中，跳过")
+            return False
+        if time.time() < self._x5sec_cooldown_until:
+            remain = int(self._x5sec_cooldown_until - time.time())
+            logger.info(f"【{self.cookie_id}】滑块验证处于冷却期，{remain}秒后可再次弹出")
+            return False
+
+        self._x5sec_solving = True
+
+        # ========== 专用Chrome路径：用Chrome原生CDP接口（不用Playwright） ==========
+        # 根因：Playwright通过CDP附加自动化域（Runtime/Page/Network等），baxia安全SDK
+        # 能检测到该自动化连接，导致无论手动还是自动拖动都 verifyFail。
+        # 改用Chrome原生HTTP CDP接口（/json/new 开标签页）——完全等同于用户手动打开，
+        # 无任何自动化附加，验证可通过；验证通过后用原生CDP读取Cookie。
+        if X5SEC_USE_USER_CHROME:
+            try:
+                result = await self._solve_via_native_cdp(punish_url)
+            except Exception as e:
+                logger.error(f"【{self.cookie_id}】原生CDP验证异常: {self._safe_str(e)}")
+                result = False
+            finally:
+                self._x5sec_solving = False
+            return result
+
+        browser = None
+        chrome_proc = None
+        profile_dir = None
+        used_user_chrome = False
+        try:
+            import urllib.request
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as p:
+                # ========== 优先：使用"专用Chrome"（复制自用户配置，身份一致） ==========
+                # 新版Chrome(136+)默认profile下忽略 --remote-debugging-port，无法直接连
+                # 用户正在运行的Chrome。因此使用复制用户配置生成的专用Chrome：
+                # 浏览器身份与用户日常浏览器一致（x5sec验证可通过），且能CDP自动控制。
+                if X5SEC_USE_USER_CHROME:
+                    ok = await self._ensure_dedicated_chrome()
+                    if not ok:
+                        logger.warning(
+                            f"【{self.cookie_id}】专用Chrome不可用（profile目录: {X5SEC_CHROME_PROFILE}）")
+                        logger.warning(
+                            f"请运行脚本复制你的Chrome配置到专用目录（或到管理界面【账号管理→🛡️】"
+                            f"手动验证并粘贴x5sec Cookie）。")
+                        self._x5sec_cooldown_until = time.time() + 120
+                        return False
+                    try:
+                        browser = await p.chromium.connect_over_cdp(
+                            f'http://127.0.0.1:{X5SEC_CDP_PORT}')
+                        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                        used_user_chrome = True
+                        logger.warning(
+                            f"【{self.cookie_id}】已连接到专用Chrome"
+                            f"（端口{X5SEC_CDP_PORT}，身份与你日常浏览器一致）")
+                    except Exception as e:
+                        logger.warning(f"【{self.cookie_id}】连接专用Chrome失败：{e}")
+                        self._x5sec_cooldown_until = time.time() + 120
+                        return False
+
+                if browser is None:
+                    # ========== 回退：干净Chrome + CDP连接 ==========
+                    # （仅在关闭"使用用户Chrome"时才会走到这里）
+                    import subprocess
+                    import socket
+                    import tempfile
+                    chrome_path = self._find_chrome_path()
+                    if not chrome_path:
+                        logger.error("未找到Chrome可执行文件，无法启动验证浏览器")
+                        self._x5sec_cooldown_until = time.time() + 120
+                        return False
+
+                    # 找一个空闲调试端口
+                    port = None
+                    for candidate in (9222, 9333, 9444, 9555):
+                        try:
+                            with socket.socket() as s:
+                                s.bind(('127.0.0.1', candidate))
+                            port = candidate
+                            break
+                        except OSError:
+                            continue
+                    if port is None:
+                        logger.error("无法获取空闲调试端口")
+                        self._x5sec_cooldown_until = time.time() + 120
+                        return False
+
+                    profile_dir = tempfile.mkdtemp(prefix='xy_chrome_')
+                    chrome_proc = subprocess.Popen(
+                        [
+                            chrome_path,
+                            f'--remote-debugging-port={port}',
+                            f'--user-data-dir={profile_dir}',
+                            '--no-first-run',
+                            '--no-default-browser-check',
+                            '--disable-blink-features=AutomationControlled',
+                            '--window-size=1280,800',
+                            'about:blank',
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+
+                    # 等待调试端口就绪（最多15秒）
+                    ready = False
+                    for _ in range(30):
+                        try:
+                            with urllib.request.urlopen(
+                                    f'http://127.0.0.1:{port}/json/version', timeout=2) as resp:
+                                if resp.status == 200:
+                                    ready = True
+                                    break
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.5)
+                    if not ready:
+                        logger.error(f"Chrome调试端口未就绪: {port}")
+                        return False
+
+                    logger.warning(
+                        f"【{self.cookie_id}】检测到x5sec风控，用干净Chrome打开滑块验证页"
+                        f"（CDP端口{port}）")
+                    browser = await p.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
+                    context = browser.contexts[0] if browser.contexts else await browser.new_context()
+
+                # 对"干净Chrome"注入反自动化伪装（仅隐藏webdriver等指纹，不注入DOM元素，
+                # 避免baxia安全SDK检测到DOM篡改导致verifyFail）
+                if not used_user_chrome:
+                    try:
+                        await context.add_init_script("""
+                            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                            window.chrome = window.chrome || { runtime: {} };
+                            Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh']});
+                            Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                            const originalQuery = window.navigator.permissions.query;
+                            window.navigator.permissions.query = (parameters) => (
+                                parameters.name === 'notifications' ?
+                                Promise.resolve({ state: Notification.permission }) :
+                                originalQuery(parameters)
+                            );
+                        """)
+                    except Exception as e:
+                        logger.warning(f"注入反自动化脚本失败: {e}")
+
+                # 注入账号Cookie（仅干净Chrome模式；用户Chrome已有真实Cookie，无需注入）
+                if not used_user_chrome:
+                    cookie_map = trans_cookies(self.cookies_str)
+                    seed_cookies = []
+                    for name, value in cookie_map.items():
+                        seed_cookies.append({
+                            'name': name,
+                            'value': value,
+                            'domain': '.goofish.com',
+                            'path': '/',
+                        })
+                        # m_h5_tk 等API Cookie作用域为 h5api.m.goofish.com，重复注入一份
+                        seed_cookies.append({
+                            'name': name,
+                            'value': value,
+                            'domain': 'h5api.m.goofish.com',
+                            'path': '/',
+                        })
+                    try:
+                        await context.add_cookies(seed_cookies)
+                    except Exception as e:
+                        logger.warning(f"注入滑块验证Cookie失败: {e}")
+
+                page = await context.new_page()
+                try:
+                    await page.goto(punish_url, wait_until='domcontentloaded', timeout=60000)
+                except Exception as e:
+                    logger.warning(f"滑块验证页面加载异常（可能仍在跳转）: {e}")
+
+                # 关键：把验证页标签页带到前台并聚焦！
+                # x5sec会检测页面是否在前台（document.visibilityState/hasFocus），
+                # CDP创建的标签页默认处于后台，会被判验证失败（即使拖对了）。
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+                await asyncio.sleep(1.5)
+                # 再次确认页面可见性，必要时点击页面使其获得焦点
+                try:
+                    vis = await page.evaluate('document.visibilityState')
+                    if vis != 'visible':
+                        logger.warning(f"验证页可见性为 {vis}，尝试点击页面聚焦")
+                        await page.mouse.click(200, 200)
+                        await asyncio.sleep(0.5)
+                except Exception:
+                    pass
+
+                # 用户Chrome模式：不再注入任何按钮/脚本！
+                # baxia安全SDK会检测DOM篡改（注入按钮+MutationObserver）导致verifyFail，
+                # 验证成功改为通过"页面跳转"检测（成功后会跳转到taobao.com/goofish.com）
+                if used_user_chrome:
+                    logger.info(f"【{self.cookie_id}】验证页已打开（不注入脚本，等待验证完成或页面跳转）")
+
+                # ========== 自动拖动滑块（AUTO_X5SEC_DRAG=1 开启；用户Chrome模式下成功率更高） ==========
+                auto_solved = False
+                if AUTO_X5SEC_DRAG:
+                    for attempt in range(1, 4):
+                        try:
+                            dragged = await self._try_auto_drag_slider(page)
+                            if not dragged:
+                                break
+                            # 等待验证结果（页面跳转/成功元素出现）
+                            await asyncio.sleep(3)
+                            if await self._check_slider_success(page):
+                                logger.info(f"【{self.cookie_id}】自动滑块第{attempt}次尝试成功")
+                                auto_solved = True
+                                break
+                            logger.warning(f"【{self.cookie_id}】自动滑块第{attempt}次尝试未通过，重试")
+                        except Exception as e:
+                            logger.warning(f"自动滑块尝试异常: {self._safe_str(e)}")
+                            break
+                        await asyncio.sleep(1)
+
+                if auto_solved:
+                    # 自动验证成功：捕获Cookie并更新到账号
+                    # 注意：只补充缺失/新增的Cookie（如x5sec、isg等风控Cookie），
+                    # 不覆盖账号已有的会话Cookie（cookie2/_m_h5_tk/unb等），
+                    # 避免用浏览器的旧会话覆盖当前有效会话导致 Session过期
+                    try:
+                        cookies = await context.cookies()
+                        captured = {}
+                        for c in cookies:
+                            if used_user_chrome and not any(
+                                    d in c.get('domain', '')
+                                    for d in ('goofish', 'taobao', 'alibaba', 'dingtalk', 'alicdn')):
+                                continue
+                            captured[c['name']] = c['value']
+                        added = {k: v for k, v in captured.items()
+                                 if k not in self.cookies or not self.cookies.get(k)}
+                        if added:
+                            self.cookies.update(added)
+                            self.cookies_str = '; '.join(
+                                [f"{k}={v}" for k, v in self.cookies.items()])
+                            await self.update_config_cookies()
+                            logger.info(
+                                f"【{self.cookie_id}】自动滑块验证成功，已补充Cookie"
+                                f"（新增{len(added)}个：{list(added.keys())}）")
+                        else:
+                            logger.info(
+                                f"【{self.cookie_id}】自动滑块验证成功，无新增Cookie需补充")
+                        return True
+                    except Exception as e:
+                        logger.warning(f"自动验证后捕获Cookie异常: {e}")
+
+                # ========== 自动拖动失败/未找到滑块，等待用户手动完成 ==========
+                # 验证成功信号：页面跳转离开验证页（验证页URL都带 _____tmd_____，
+                # 成功后跳转到 taobao.com / www.goofish.com 等正常页面）
+                logger.info(f"【{self.cookie_id}】请在验证窗口中手动完成滑块（完成后页面会自动跳转）")
+                start_time = time.time()
+                max_wait = 300  # 5分钟
+                success = False
+                while time.time() - start_time < max_wait:
+                    if page.is_closed():
+                        logger.warning(f"【{self.cookie_id}】滑块验证窗口被用户关闭")
+                        break
+                    try:
+                        cur_url = page.url or ''
+                        # 页面已离开验证流程（不再包含 _____tmd_____）且不是空白页 → 验证成功
+                        if cur_url and cur_url != 'about:blank' and '_____tmd_____' not in cur_url:
+                            # 验证成功：只补充缺失/新增的Cookie（不覆盖已有会话Cookie）
+                            cookies = await context.cookies()
+                            captured = {}
+                            for c in cookies:
+                                if used_user_chrome and not any(
+                                        d in c.get('domain', '')
+                                        for d in ('goofish', 'taobao', 'alibaba', 'dingtalk', 'alicdn')):
+                                    continue
+                                captured[c['name']] = c['value']
+                            added = {k: v for k, v in captured.items()
+                                     if k not in self.cookies or not self.cookies.get(k)}
+                            if added:
+                                self.cookies.update(added)
+                                self.cookies_str = '; '.join(
+                                    [f"{k}={v}" for k, v in self.cookies.items()])
+                                await self.update_config_cookies()
+                                logger.info(
+                                    f"【{self.cookie_id}】滑块验证完成（页面已跳转: {cur_url[:80]}），"
+                                    f"已补充Cookie（新增{len(added)}个：{list(added.keys())}）")
+                            else:
+                                logger.info(
+                                    f"【{self.cookie_id}】滑块验证完成（页面已跳转），无新增Cookie需补充")
+                            success = True
+                            break
+                    except Exception as e:
+                        logger.warning(f"轮询滑块验证状态异常: {e}")
+                    await asyncio.sleep(1)
+
+                if not success:
+                    # 验证未完成，设置冷却时间避免频繁弹窗
+                    self._x5sec_cooldown_until = time.time() + 120
+                    logger.warning(f"【{self.cookie_id}】滑块验证未完成，进入120秒冷却")
+                return success
+
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】滑块验证异常: {self._safe_str(e)}")
+            self._x5sec_cooldown_until = time.time() + 120
+            return False
+        finally:
+            self._x5sec_solving = False
+            if browser:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+            # 清理临时Chrome进程和profile目录
+            if chrome_proc:
+                try:
+                    chrome_proc.terminate()
+                except Exception:
+                    pass
+            if profile_dir:
+                try:
+                    import shutil
+                    shutil.rmtree(profile_dir, ignore_errors=True)
+                except Exception:
+                    pass
+
+    async def _solve_via_native_cdp(self, punish_url: str) -> bool:
+        """用Chrome原生CDP接口完成x5sec验证（不经过Playwright，避免自动化指纹检测）
+
+        流程：
+        1. 用Chrome原生HTTP接口 /json/new 打开验证页（等同用户手动打开，无自动化附加）
+        2. 用户手动拖动滑块完成验证
+        3. 轮询标签页URL：验证页URL都带 _____tmd_____，成功后跳转到 taobao.com 等正常页面
+        4. 用原生CDP WebSocket（Network.getAllCookies）读取Cookie并补充到账号
+        """
+        import aiohttp
+        cdp = f'http://127.0.0.1:{X5SEC_CDP_PORT}'
+
+        # 1. 确保专用Chrome在运行
+        if not await self._ensure_dedicated_chrome():
+            logger.warning(
+                f"【{self.cookie_id}】专用Chrome不可用（profile目录: {X5SEC_CHROME_PROFILE}），"
+                f"可到管理界面【账号管理→🛡️】手动验证并粘贴x5sec Cookie")
+            self._x5sec_cooldown_until = time.time() + 120
+            return False
+
+        # 2. 用Chrome原生接口打开验证页（新标签页）
+        target_id = None
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.put(f'{cdp}/json/new', params={'url': punish_url},
+                                 timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    target = await r.json()
+                    target_id = target.get('id')
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】打开验证标签页失败: {self._safe_str(e)}")
+            return False
+        if not target_id:
+            logger.error("【{self.cookie_id}】打开验证标签页失败（无target id）")
+            return False
+
+        logger.info(
+            f"【{self.cookie_id}】已在专用Chrome中打开验证页（原生标签页，无自动化指纹），"
+            f"请手动拖动滑块完成验证")
+
+        # 3. 轮询标签页URL，等待验证成功（离开 _____tmd_____）
+        start = time.time()
+        success = False
+        while time.time() - start < 300:
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(f'{cdp}/json', timeout=aiohttp.ClientTimeout(total=10)) as r:
+                        targets = await r.json()
+            except Exception:
+                await asyncio.sleep(1)
+                continue
+            tab_url = ''
+            exists = False
+            for t in targets:
+                if t.get('id') == target_id:
+                    exists = True
+                    tab_url = t.get('url', '') or ''
+                    break
+            if not exists:
+                logger.warning(f"【{self.cookie_id}】验证标签页已被关闭")
+                break
+            if tab_url and tab_url != 'about:blank' and '_____tmd_____' not in tab_url:
+                logger.info(f"【{self.cookie_id}】验证成功，页面已跳转: {tab_url[:100]}")
+                success = True
+                break
+            await asyncio.sleep(1)
+
+        if not success:
+            self._x5sec_cooldown_until = time.time() + 120
+            logger.warning(f"【{self.cookie_id}】滑块验证未完成，进入120秒冷却")
+            return False
+
+        # 4. 读取Cookie并只补充新增项
+        cookies = await self._cdp_get_all_cookies(target_id)
+        captured = {}
+        for c in cookies:
+            domain = c.get('domain', '') or ''
+            if not any(d in domain for d in ('goofish', 'taobao', 'alibaba', 'dingtalk', 'alicdn')):
+                continue
+            captured[c.get('name')] = c.get('value')
+        added = {k: v for k, v in captured.items()
+                 if k not in self.cookies or not self.cookies.get(k)}
+        if added:
+            self.cookies.update(added)
+            self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
+            await self.update_config_cookies()
+            logger.info(
+                f"【{self.cookie_id}】验证完成，已补充Cookie（新增{len(added)}个：{list(added.keys())}）")
+        else:
+            logger.info(f"【{self.cookie_id}】验证完成，无新增Cookie需补充")
+        return True
+
+    async def _cdp_get_all_cookies(self, target_id: str = None):
+        """通过原生CDP WebSocket读取浏览器全部Cookie（Network.getAllCookies）"""
+        import aiohttp
+        import websockets
+        cdp = f'http://127.0.0.1:{X5SEC_CDP_PORT}'
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(f'{cdp}/json', timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    targets = await r.json()
+        except Exception as e:
+            logger.warning(f"获取CDP targets失败: {self._safe_str(e)}")
+            return []
+
+        ws_url = None
+        for t in targets:
+            if t.get('type') == 'page' and t.get('webSocketDebuggerUrl'):
+                if target_id is None or t.get('id') == target_id:
+                    ws_url = t['webSocketDebuggerUrl']
+                    break
+        if not ws_url:
+            for t in targets:
+                if t.get('type') == 'page' and t.get('webSocketDebuggerUrl'):
+                    ws_url = t['webSocketDebuggerUrl']
+                    break
+        if not ws_url:
+            logger.warning("未找到可用的page target用于读取Cookie")
+            return []
+
+        try:
+            async with websockets.connect(ws_url, max_size=16 * 1024 * 1024) as ws:
+                await ws.send(json.dumps({"id": 1, "method": "Network.enable", "params": {}}))
+                await ws.send(json.dumps({"id": 2, "method": "Network.getAllCookies", "params": {}}))
+                while True:
+                    msg = json.loads(await ws.recv())
+                    if msg.get('id') == 2:
+                        return msg.get('result', {}).get('cookies', [])
+        except Exception as e:
+            logger.warning(f"读取Cookie失败: {self._safe_str(e)}")
+            return []
+
+    async def _ensure_dedicated_chrome(self) -> bool:
+        """确保专用Chrome（复制自用户配置的profile + 调试端口）在运行
+
+        Returns:
+            bool: 专用Chrome是否可用（调试端口已就绪）
+        """
+        import subprocess
+        import urllib.request
+
+        # 1. 端口已在监听 → 直接可用
+        try:
+            with urllib.request.urlopen(
+                    f'http://127.0.0.1:{X5SEC_CDP_PORT}/json/version', timeout=2) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+
+        # 2. 检查专用profile是否存在
+        if not os.path.isdir(os.path.join(X5SEC_CHROME_PROFILE, 'Default')):
+            logger.error(f"专用Chrome profile不存在: {X5SEC_CHROME_PROFILE}")
+            return False
+
+        # 3. 启动专用Chrome（常驻，保持调试端口与profile身份）
+        chrome_path = self._find_chrome_path()
+        if not chrome_path:
+            logger.error("未找到Chrome可执行文件")
+            return False
+        try:
+            subprocess.Popen(
+                [
+                    chrome_path,
+                    f'--remote-debugging-port={X5SEC_CDP_PORT}',
+                    f'--user-data-dir={X5SEC_CHROME_PROFILE}',
+                    '--no-first-run',
+                    '--no-default-browser-check',
+                    'about:blank',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            logger.error(f"启动专用Chrome失败: {self._safe_str(e)}")
+            return False
+
+        # 4. 等待端口就绪（最多20秒）
+        for _ in range(40):
+            try:
+                with urllib.request.urlopen(
+                        f'http://127.0.0.1:{X5SEC_CDP_PORT}/json/version', timeout=2) as resp:
+                    if resp.status == 200:
+                        logger.info(f"专用Chrome已启动（端口{X5SEC_CDP_PORT}）")
+                        return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        logger.error(f"专用Chrome调试端口未就绪: {X5SEC_CDP_PORT}")
+        return False
+
+    async def _inject_done_button_on_page(self, page):
+        """在指定页面注入'已完成验证'按钮（页面作用域，不污染用户浏览器其他标签页）"""
+        inject_js = """() => {
+            function addBtn() {
+                if (document.getElementById('xy-done-btn')) return;
+                var b = document.createElement('button');
+                b.id = 'xy-done-btn';
+                b.textContent = '✅ 我已完成验证，点击继续';
+                b.style.cssText = 'position:fixed;top:15px;right:15px;z-index:999999;padding:12px 20px;font-size:15px;background:#07c160;color:#fff;border:none;border-radius:8px;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.35);font-family:system-ui,sans-serif;';
+                b.onclick = function() {
+                    document.cookie = '_xy_done=1; path=/';
+                    b.textContent = '已确认，正在完成登录...';
+                    b.disabled = true;
+                };
+                document.body.appendChild(b);
+            }
+            addBtn();
+            new MutationObserver(addBtn).observe(document.documentElement, {childList: true, subtree: true});
+            window.addEventListener('load', addBtn);
+        }"""
+        try:
+            await page.evaluate(inject_js)
+        except Exception as e:
+            logger.warning(f"页面级注入完成按钮失败: {self._safe_str(e)}")
+
+        # 页面跳转后重新注入
+        async def _reinject():
+            try:
+                await page.evaluate(inject_js)
+            except Exception:
+                pass
+        try:
+            page.on('framenavigated', lambda frame: asyncio.create_task(_reinject()) if frame == page.main_frame else None)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _find_chrome_path():
+        """定位Chrome可执行文件路径"""
+        import os
+        candidates = [
+            os.path.expandvars(r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe'),
+            os.path.expandvars(r'%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe'),
+            os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'),
+        ]
+        for c in candidates:
+            if c and os.path.exists(c):
+                return c
+        # 注册表兜底
+        try:
+            import winreg
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe') as k:
+                        v, _ = winreg.QueryValueEx(k, '')
+                        if v and os.path.exists(v):
+                            return v
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        return None
+
+    async def _try_auto_drag_slider(self, page) -> bool:
+        """尝试自动识别并拖动x5sec滑块（尽力而为）
+
+        优先使用经典nc滑块结构（拼图元素位置即缺口距离，无需图像识别）；
+        Canvas形态时用像素梯度分析兜底。
+        返回True表示已执行拖动（需再调用_check_slider_success确认是否通过）。
+        """
+        import math
+        try:
+            # 拖动前强制把页面带到前台聚焦（x5sec会检测页面是否在后台）
+            try:
+                await page.bring_to_front()
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+
+            # 等待验证码渲染（最多12秒），期间反复轮询所有可能的滑块按钮选择器
+            slider_selectors = [
+                '#nc_1_n1z', '[class*="nc_1_n1z"]',
+                '[role="slider"]', '[class*="slider-btn"]', '[class*="btn_slide"]', '[class*="slide-btn"]',
+            ]
+            slider_btn = None
+            for _ in range(24):
+                for sel in slider_selectors:
+                    try:
+                        el = await page.query_selector(sel)
+                    except Exception:
+                        el = None
+                    if el:
+                        slider_btn = el
+                        break
+                if slider_btn:
+                    break
+                await asyncio.sleep(0.5)
+
+            if not slider_btn:
+                logger.info("未找到滑块按钮（可能验证码形态不兼容），输出结构诊断")
+                await self._dump_captcha_structure(page)
+                return False
+
+            # 计算拖动距离
+            distance = None
+
+            # 模式一：slidetounlock（滑动解锁）——把滑块从最左拖到最右，无需拼图对齐
+            try:
+                scale_text = await page.query_selector('.scale_text, [class*=scale_text]')
+                if scale_text:
+                    st_cls = await scale_text.evaluate('(e) => String(e.className)') or ''
+                    if 'slidetounlock' in st_cls or 'slide' in st_cls.lower():
+                        track_el = await page.query_selector('.nc_scale, [class*=nc_scale], .nc_bg, [class*=nc_bg]')
+                        btn_box = await slider_btn.bounding_box()
+                        if track_el and btn_box:
+                            tb = await track_el.bounding_box()
+                            if tb and tb['width'] > 50 and btn_box['width'] > 5:
+                                # 拖满轨道：起点=按钮中心，终点=轨道右端-按钮半宽
+                                distance = (tb['width'] - btn_box['width'])
+                                logger.info(f"滑动解锁模式：轨道{tb['width']:.0f}px - 按钮{btn_box['width']:.0f}px = 拖动距离 {distance:.0f}px")
+            except Exception as e:
+                logger.warning(f"slidetounlock检测异常: {self._safe_str(e)}")
+
+            # 模式二：经典nc拼图（拼图元素位置即缺口距离）
+            if distance is None or distance <= 0:
+                piece = await page.query_selector('#nc_1__scale_bg2, [class*="nc_1__scale_bg2"], [class*="jigsaw"], [class*="puzzle"]')
+                if piece:
+                    track = await page.query_selector('#nc_1__scale_bg, [class*="nc_1__scale_bg"]')
+                    if track:
+                        piece_box = await piece.bounding_box()
+                        track_box = await track.bounding_box()
+                        if piece_box and track_box:
+                            distance = piece_box['x'] - track_box['x']
+                    if distance is None or distance <= 0:
+                        # 尝试CSS left
+                        try:
+                            left = await piece.evaluate(
+                                "(e) => { const l = parseFloat(getComputedStyle(e).left); return isNaN(l) ? e.offsetLeft : l; }")
+                            if left and float(left) > 0:
+                                distance = float(left)
+                        except Exception:
+                            pass
+                    if distance:
+                        logger.info(f"经典nc拼图定位缺口距离: {distance:.0f}px")
+
+            if distance is None or distance <= 0:
+                # 等nc背景渲染完成后，扫描轨道/背景容器内的拼图元素
+                track_el = None
+                for sel in ['.nc_scale', '[class*=nc_scale]', '.nc_bg', '[class*=nc_bg]']:
+                    track_el = await page.query_selector(sel)
+                    if track_el:
+                        break
+                if track_el:
+                    # 等待渲染（最多8秒）
+                    for _ in range(16):
+                        tb = await track_el.bounding_box()
+                        if tb and tb['width'] > 10:
+                            break
+                        await asyncio.sleep(0.5)
+                    track_box = await track_el.bounding_box()
+                    # 扫描容器内所有子元素，找绝对定位/带left偏移或transform的（即拼图块）
+                    try:
+                        info = await track_el.evaluate("""(el) => {
+                            const items = [];
+                            for (const kid of el.querySelectorAll('*')) {
+                                const s = getComputedStyle(kid);
+                                const r = kid.getBoundingClientRect();
+                                items.push({
+                                    tag: kid.tagName,
+                                    cls: String(kid.className).slice(0, 60),
+                                    x: r.x, y: r.y, w: r.width, h: r.height,
+                                    left: s.left, transform: s.transform,
+                                    src: (kid.tagName === 'IMG' ? (kid.src || '').slice(0, 60) : '')
+                                });
+                            }
+                            return items;
+                        }""")
+                        piece_box = None
+                        for it in info:
+                            # 拼图块特征：有left偏移或transform，且是图片或尺寸较小
+                            has_offset = (it['left'] and it['left'] != 'auto' and float(str(it['left']).replace('px','') or 0) > 1) or \
+                                         (it['transform'] and it['transform'] != 'none')
+                            is_img = it['tag'] == 'IMG'
+                            if (has_offset or is_img) and it['w'] and it['w'] > 10 and it['h'] > 10:
+                                piece_box = it
+                                logger.info(f"NC容器内找到候选拼图元素: <{it['tag']}> class={it['cls']} x={it['x']:.0f} w={it['w']:.0f} left={it['left']} transform={it['transform']}")
+                                break
+                        if piece_box and track_box:
+                            distance = piece_box['x'] - track_box['x']
+                            logger.info(f"NC容器拼图定位缺口距离: {distance:.0f}px")
+                    except Exception as e:
+                        logger.warning(f"NC容器拼图扫描异常: {self._safe_str(e)}")
+
+            if distance is None or distance <= 0:
+                # 找不到缺口：输出页面结构诊断信息，便于分析真实验证码形态
+                await self._dump_captcha_structure(page)
+                # Canvas像素分析兜底
+                distance = await self._detect_gap_from_canvas(page)
+                if distance is None:
+                    logger.info("无法自动定位缺口距离，跳过自动拖动")
+                    return False
+
+            # 执行人性化拖动：分段变速 + 随机停顿 + 末端过冲回正
+            # x5sec对轨迹行为分析严格，线性缓动容易被识别为机器
+            import random
+            box = await slider_btn.bounding_box()
+            if not box or box['width'] < 5:
+                logger.info("滑块按钮位置无效，跳过自动拖动")
+                return False
+
+            sx = box['x'] + box['width'] / 2
+            sy = box['y'] + box['height'] / 2
+            total = distance
+            # 滑动解锁模式把按钮送到轨道末端：距离微调+3px确保到位
+            total += 3
+
+            # 移动到按钮上方，先悬停
+            await page.mouse.move(sx, sy, steps=5)
+            await asyncio.sleep(0.3 + random.random() * 0.25)
+            await page.mouse.down()
+            await asyncio.sleep(0.12 + random.random() * 0.15)
+
+            # 第一段：快速启动（总距离的 ~35%）
+            seg1 = total * 0.35
+            await page.mouse.move(sx + seg1, sy + random.uniform(-1, 1), steps=5)
+            await asyncio.sleep(0.06 + random.random() * 0.08)
+
+            # 第二段：中速推进（到 ~80%），带轻微上下抖动
+            seg2 = total * 0.80
+            for j in range(6):
+                x = sx + seg2 * (j + 1) / 6 + random.uniform(-0.8, 0.8)
+                y = sy + random.uniform(-1.5, 1.5)
+                await page.mouse.move(x, y, steps=2)
+                await asyncio.sleep(0.03 + random.random() * 0.05)
+
+            # 第三段：慢速逼近终点（到100%）
+            for j in range(1, 7):
+                x = sx + total * (0.80 + 0.20 * j / 6) + random.uniform(-0.4, 0.4)
+                y = sy + random.uniform(-1, 1)
+                await page.mouse.move(x, y, steps=2)
+                await asyncio.sleep(0.035 + random.random() * 0.05)
+
+            # 末端：轻微过冲再回正（更像人手）
+            await page.mouse.move(sx + total + 2.5, sy + random.uniform(-1, 1), steps=3)
+            await asyncio.sleep(0.1 + random.random() * 0.08)
+            await page.mouse.move(sx + total, sy, steps=3)
+            await asyncio.sleep(0.18 + random.random() * 0.1)
+            await page.mouse.up()
+
+            # 回读滑块按钮位置，确认拖拽事件是否真正生效
+            try:
+                moved_box = await slider_btn.bounding_box()
+                if moved_box:
+                    moved = moved_box['x'] - box['x']
+                    logger.info(f"拖拽后按钮位置回读: 起点x={box['x']:.0f} -> 终点x={moved_box['x']:.0f} (位移{moved:.0f}px, 目标{total:.0f}px)")
+                    if moved < total * 0.6:
+                        logger.warning(f"滑块按钮位移不足（{moved:.0f}px < {total*0.6:.0f}px），拖拽事件可能未生效")
+            except Exception as e:
+                logger.warning(f"滑块位置回读异常: {self._safe_str(e)}")
+
+            logger.info(f"自动滑块拖动完成，距离: {distance:.0f}px（含微调共{total:.0f}px）")
+            return True
+
+        except Exception as e:
+            logger.warning(f"自动滑块拖动异常: {self._safe_str(e)}")
+            return False
+
+    async def _dump_captcha_structure(self, page):
+        """输出验证码页面结构诊断信息（用于适配真实滑块形态）"""
+        try:
+            logger.info("===== 验证码页面结构诊断 =====")
+            try:
+                logger.info(f"当前URL: {(page.url or '')[:130]}")
+            except Exception:
+                pass
+            for f in page.frames:
+                try:
+                    logger.info(f"-- frame: {f.url[:110]}")
+                    canvases = await f.query_selector_all('canvas')
+                    imgs = await f.query_selector_all('img')
+                    logger.info(f"   canvases={len(canvases)} imgs={len(imgs)}")
+                    for ci, c in enumerate(canvases[:5]):
+                        box = await c.bounding_box()
+                        logger.info(f"   canvas[{ci}] box={box}")
+                    for ii, im in enumerate(imgs[:10]):
+                        src = await im.get_attribute('src') or ''
+                        box = await im.bounding_box()
+                        logger.info(f"   img[{ii}] box={box} src={src[:110]}")
+                    for sel in ['[class*=slider]', '[class*=nc_]', '[class*=drag]', '[class*=btn]',
+                                '[class*=track]', '[class*=piece]', '[class*=jigsaw]', '[class*=puzzle]',
+                                '[class*=captcha]', '[role=slider]']:
+                        els = await f.query_selector_all(sel)
+                        for e2 in els[:5]:
+                            box = await e2.bounding_box()
+                            if not box:
+                                continue
+                            cls = await e2.evaluate('(e) => String(e.className)') or ''
+                            tag = await e2.evaluate('(e) => e.tagName')
+                            logger.info(f"   EL[{sel}] <{tag}> box={box} class={cls[:70]}")
+                    # 专门dump nc背景/轨道容器的子元素（拼图缺口位置）
+                    for cont_sel in ['.nc_bg', '.nc_scale', '.nc_wrapper', '[class*=nc_bg]', '[class*=nc_scale]']:
+                        try:
+                            cont = await f.query_selector(cont_sel)
+                            if not cont:
+                                continue
+                            kids = await cont.query_selector_all('*')
+                            for kid in kids[:8]:
+                                kbox = await kid.bounding_box()
+                                kcls = await kid.evaluate('(e) => String(e.className)') or ''
+                                kstyle = await kid.evaluate(
+                                    '(e) => { const s = getComputedStyle(e); '
+                                    'return "left=" + s.left + " top=" + s.top + " transform=" + s.transform + " bg=" + (s.backgroundImage||"").slice(0,40); }') or ''
+                                ktag = await kid.evaluate('(e) => e.tagName')
+                                logger.info(
+                                    f"   NC-CHILD[{cont_sel}] <{ktag}> class={kcls[:50]} box={kbox} style({kstyle[:110]})")
+                        except Exception as e:
+                            logger.info(f"   NC容器诊断异常[{cont_sel}]: {self._safe_str(e)}")
+                except Exception as e:
+                    logger.info(f"   frame诊断异常: {self._safe_str(e)}")
+        except Exception as e:
+            logger.warning(f"验证码结构诊断异常: {self._safe_str(e)}")
+
+    async def _check_slider_success(self, page) -> bool:
+        """检查滑块验证是否通过"""
+        try:
+            # 1. 经典nc成功标志：文案变为"验证通过"或wrapper带成功class
+            for sel, attr, expect in [
+                ('#nc_1__scale_text', 'textContent', '验证通过'),
+                ('#nc_1__scale_text', 'textContent', '成功'),
+                ('#nc_1_wrapper', 'className', 'nc_ok'),
+                ('#nc_1_wrapper', 'className', 'nc-container'),
+            ]:
+                try:
+                    el = await page.query_selector(sel)
+                    if el:
+                        val = await el.evaluate(f"(e) => e.{attr}")
+                        if expect in (val or ''):
+                            return True
+                except Exception:
+                    pass
+            # 2. 页面离开验证流程（验证页URL都带 _____tmd_____，成功后跳转到正常页面）
+            try:
+                url = page.url or ''
+            except Exception:
+                url = ''
+            if url and '_____tmd_____' not in url and url != 'about:blank':
+                logger.info(f"页面已跳转离开验证页: {url[:100]}")
+                return True
+            return False
+        except Exception as e:
+            logger.warning(f"检查滑块成功状态异常: {self._safe_str(e)}")
+            return False
+
+    async def _detect_gap_from_canvas(self, page):
+        """从canvas截图检测拼图缺口位置（尽力而为）"""
+        try:
+            import io
+            from PIL import Image
+            canvas = await page.query_selector('canvas')
+            if not canvas:
+                return None
+            box = await canvas.bounding_box()
+            if not box or box['width'] < 100 or box['height'] < 40:
+                return None
+            shot = await page.screenshot(clip={
+                'x': box['x'], 'y': box['y'],
+                'width': box['width'], 'height': box['height']})
+            img = Image.open(io.BytesIO(shot)).convert('L')
+            import numpy as np
+            arr = np.asarray(img, dtype=np.float32)
+            h, w = arr.shape
+            # 逐列计算与左侧相邻列的绝对差之和（水平梯度），缺口边缘会有显著的纵向线条
+            grad = np.abs(np.diff(arr, axis=1)).sum(axis=0)
+            # 平滑
+            kernel = np.ones(5) / 5
+            grad_smooth = np.convolve(grad, kernel, mode='same')
+            # 取中后段（左1/4到右3/4）的最大梯度位置作为缺口
+            start = int(w * 0.15)
+            end = int(w * 0.85)
+            if end <= start + 10:
+                return None
+            best = int(np.argmax(grad_smooth[start:end]) + start)
+            # 缺口中心约在边缘右侧（拼图宽度通常40-60px）
+            gap_x = best
+            logger.info(f"Canvas像素分析定位缺口边缘: x={gap_x}, 画布宽={w}")
+            return float(gap_x)
+        except Exception as e:
+            logger.warning(f"Canvas缺口检测异常: {self._safe_str(e)}")
             return None
 
     async def update_config_cookies(self):
@@ -3037,28 +4027,33 @@ class XianyuLive:
                     logger.info(f"成功获取到 {len(items_list)} 个商品")
 
                     # 打印商品详细信息到控制台
-                    print("\n" + "="*80)
-                    print(f"📦 账号 {self.myid} 的商品列表 (第{page_number}页，{len(items_list)} 个商品)")
-                    print("="*80)
+                    # 注意：Windows 控制台默认 GBK 编码，emoji 可能导致
+                    # UnicodeEncodeError，这里加保护避免中断商品获取流程
+                    try:
+                        print("\n" + "="*80)
+                        print(f"📦 账号 {self.myid} 的商品列表 (第{page_number}页，{len(items_list)} 个商品)")
+                        print("="*80)
 
-                    for i, item in enumerate(items_list, 1):
-                        print(f"\n🔸 商品 {i}:")
-                        print(f"   商品ID: {item.get('id', 'N/A')}")
-                        print(f"   商品标题: {item.get('title', 'N/A')}")
-                        print(f"   价格: {item.get('price_text', 'N/A')}")
-                        print(f"   分类ID: {item.get('category_id', 'N/A')}")
-                        print(f"   商品状态: {item.get('item_status', 'N/A')}")
-                        print(f"   拍卖类型: {item.get('auction_type', 'N/A')}")
-                        print(f"   详情链接: {item.get('detail_url', 'N/A')}")
-                        if item.get('pic_info'):
-                            pic_info = item['pic_info']
-                            print(f"   图片信息: {pic_info.get('width', 'N/A')}x{pic_info.get('height', 'N/A')}")
-                            print(f"   图片链接: {pic_info.get('picUrl', 'N/A')}")
-                        print(f"   完整信息: {json.dumps(item, ensure_ascii=False, indent=2)}")
+                        for i, item in enumerate(items_list, 1):
+                            print(f"\n🔸 商品 {i}:")
+                            print(f"   商品ID: {item.get('id', 'N/A')}")
+                            print(f"   商品标题: {item.get('title', 'N/A')}")
+                            print(f"   价格: {item.get('price_text', 'N/A')}")
+                            print(f"   分类ID: {item.get('category_id', 'N/A')}")
+                            print(f"   商品状态: {item.get('item_status', 'N/A')}")
+                            print(f"   拍卖类型: {item.get('auction_type', 'N/A')}")
+                            print(f"   详情链接: {item.get('detail_url', 'N/A')}")
+                            if item.get('pic_info'):
+                                pic_info = item['pic_info']
+                                print(f"   图片信息: {pic_info.get('width', 'N/A')}x{pic_info.get('height', 'N/A')}")
+                                print(f"   图片链接: {pic_info.get('picUrl', 'N/A')}")
+                            print(f"   完整信息: {json.dumps(item, ensure_ascii=False, indent=2)}")
 
-                    print("\n" + "="*80)
-                    print("✅ 商品列表获取完成")
-                    print("="*80)
+                        print("\n" + "="*80)
+                        print("✅ 商品列表获取完成")
+                        print("="*80)
+                    except Exception as print_e:
+                        logger.warning(f"打印商品信息到控制台失败（不影响商品获取）: {print_e}")
 
                     # 自动保存商品信息到数据库
                     if items_list:

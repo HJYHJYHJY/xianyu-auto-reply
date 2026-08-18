@@ -33,6 +33,36 @@ DEFAULT_ADMIN_PASSWORD = "admin123"  # 系统初始化时的默认密码
 SESSION_TOKENS = {}  # 存储会话token: {token: {'user_id': int, 'username': str, 'timestamp': float}}
 TOKEN_EXPIRE_TIME = 24 * 60 * 60  # token过期时间：24小时
 
+# 会话持久化文件：服务重启后无需重新登录管理页面
+SESSION_FILE = Path(__file__).parent / "data" / "sessions.json"
+
+
+def _load_sessions():
+    """从文件加载会话（服务重启后保持登录）"""
+    try:
+        if SESSION_FILE.exists():
+            with open(SESSION_FILE, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                SESSION_TOKENS.update(loaded)
+                logger.info(f"已从文件加载 {len(loaded)} 个登录会话")
+    except Exception as e:
+        logger.warning(f"加载会话文件失败: {e}")
+
+
+def _save_sessions():
+    """保存会话到文件"""
+    try:
+        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(SESSION_FILE, 'w', encoding='utf-8') as f:
+            json.dump(SESSION_TOKENS, f)
+    except Exception as e:
+        logger.warning(f"保存会话文件失败: {e}")
+
+
+# 启动时加载已持久化的会话，避免重启后重新登录
+_load_sessions()
+
 # HTTP Bearer认证
 security = HTTPBearer(auto_error=False)
 
@@ -155,6 +185,7 @@ def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(s
     # 检查token是否过期
     if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
         del SESSION_TOKENS[token]
+        _save_sessions()
         return None
 
     return token_data
@@ -480,6 +511,7 @@ async def login(request: LoginRequest):
                     'username': user['username'],
                     'timestamp': time.time()
                 }
+                _save_sessions()
 
                 # 区分管理员和普通用户的日志
                 if user['username'] == ADMIN_USERNAME:
@@ -513,6 +545,7 @@ async def login(request: LoginRequest):
                 'username': user['username'],
                 'timestamp': time.time()
             }
+            _save_sessions()
 
             logger.info(f"【{user['username']}#{user['id']}】邮箱登录成功")
 
@@ -557,6 +590,7 @@ async def login(request: LoginRequest):
             'username': user['username'],
             'timestamp': time.time()
         }
+        _save_sessions()
 
         logger.info(f"【{user['username']}#{user['id']}】验证码登录成功")
 
@@ -591,6 +625,7 @@ async def verify(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
 async def logout(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
     if credentials and credentials.credentials in SESSION_TOKENS:
         del SESSION_TOKENS[credentials.credentials]
+        _save_sessions()
     return {"message": "已登出"}
 
 
@@ -1521,6 +1556,63 @@ def get_auto_confirm(cid: str, current_user: Dict[str, Any] = Depends(get_curren
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== x5sec 风控验证（滑块）相关接口 ====================
+
+class X5SecIn(BaseModel):
+    x5sec: str  # 手动完成滑块验证后获得的 x5sec Cookie 值
+
+
+@app.get("/cookies/{cid}/punish-url")
+def get_punish_url(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取账号最近的x5sec风控惩罚链接（用于手动验证兜底方案）"""
+    try:
+        from XianyuAutoAsync import X5SEC_PUNISH_URLS
+        punish_url = X5SEC_PUNISH_URLS.get(cid, '')
+        return {"success": True, "punish_url": punish_url}
+    except Exception as e:
+        log_with_user('error', f"获取惩罚链接异常: {str(e)}", current_user)
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/cookies/{cid}/x5sec")
+def set_x5sec_cookie(cid: str, data: X5SecIn, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """手动设置x5sec Cookie（在浏览器完成滑块验证后，将x5sec Cookie值粘贴到这里）
+
+    设置后会保存到数据库并重启账号任务，使新的x5sec Cookie生效。
+    """
+    if not data.x5sec or not data.x5sec.strip():
+        return {"success": False, "message": "缺少x5sec值"}
+    try:
+        # 检查cookie是否属于当前用户
+        user_id = current_user['user_id']
+        from db_manager import db_manager
+        from utils.xianyu_utils import trans_cookies
+        user_cookies = db_manager.get_all_cookies(user_id)
+        if cid not in user_cookies:
+            raise HTTPException(status_code=403, detail="无权限操作该Cookie")
+
+        # 合并x5sec到现有Cookie字符串（保留其他Cookie不变）
+        cookies_str = user_cookies[cid]
+        cookie_map = trans_cookies(cookies_str)
+        cookie_map['x5sec'] = data.x5sec.strip()
+        new_cookies_str = '; '.join([f"{k}={v}" for k, v in cookie_map.items()])
+
+        # 更新数据库并重启账号任务
+        if cookie_manager.manager is not None:
+            cookie_manager.manager.update_cookie(cid, new_cookies_str)
+        else:
+            db_manager.save_cookie(cid, new_cookies_str, user_id)
+
+        log_with_user('info', f"手动设置x5sec Cookie成功: {cid}", current_user)
+        return {"success": True, "message": "x5sec Cookie已设置，账号任务已重启"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        log_with_user('error', f"设置x5sec Cookie异常: {str(e)}", current_user)
+        return {"success": False, "message": f"设置失败: {str(e)}"}
 
 
 

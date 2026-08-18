@@ -35,6 +35,19 @@ class GetLoginParamsError(Exception):
     """获取登录参数错误"""
 
 
+def _sanitize_params(params: dict) -> dict:
+    """将参数中的布尔值/None转为aiohttp可接受的字符串"""
+    out = {}
+    for k, v in params.items():
+        if isinstance(v, bool):
+            out[k] = 'true' if v else 'false'
+        elif v is None:
+            out[k] = ''
+        else:
+            out[k] = v
+    return out
+
+
 class GetLoginQRCodeError(Exception):
     """获取登录二维码失败"""
 
@@ -92,7 +105,11 @@ class QRLoginManager:
         return "; ".join([f"{k}={v}" for k, v in cookies.items()])
 
     async def _get_mh5tk(self, session: QRLoginSession) -> dict:
-        """获取m_h5_tk和m_h5_tk_enc"""
+        """获取m_h5_tk和m_h5_tk_enc
+
+        注意：此接口使用aiohttp而非httpx——闲鱼网关对httpx的TLS指纹
+        会返回ConnectError（风控级别），aiohttp可正常访问。
+        """
         params = {
             "jsv": "2.7.2",
             "appKey": "34839810",
@@ -108,14 +125,16 @@ class QRLoginManager:
             "spm_cnt": "a21ybx.home.0.0",
         }
 
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        import aiohttp
+        async with aiohttp.ClientSession() as client:
             resp = await client.post(
-                self.api_h5_tk, params=params, headers=self.headers
+                self.api_h5_tk, params=params, headers=self.headers,
+                timeout=aiohttp.ClientTimeout(total=20),
             )
             cookies = {}
             for k, v in resp.cookies.items():
-                cookies[k] = v
-                session.cookies[k] = v
+                cookies[k] = v.value
+                session.cookies[k] = v.value
             return cookies
 
     async def _get_login_params(self, session: QRLoginSession) -> dict:
@@ -134,17 +153,20 @@ class QRLoginManager:
             "rnd": random(),
         }
 
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        import aiohttp
+        async with aiohttp.ClientSession() as client:
             resp = await client.get(
                 self.api_mini_login,
-                params=params,
+                params=_sanitize_params(params),
                 cookies=session.cookies,
                 headers=self.headers,
+                timeout=aiohttp.ClientTimeout(total=20),
             )
+            text = await resp.text()
 
             # 正则匹配需要的json数据
             pattern = r"window\.viewData\s*=\s*(\{.*?\});"
-            match = re.search(pattern, resp.text)
+            match = re.search(pattern, text)
             if match:
                 json_string = match.group(1)
                 view_data = json.loads(json_string)
@@ -174,13 +196,15 @@ class QRLoginManager:
             logger.info(f"获取登录参数成功: {session_id}")
 
             # 3. 生成二维码
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            import aiohttp
+            async with aiohttp.ClientSession() as client:
                 resp = await client.get(
                     self.api_generate_qr,
-                    params=login_params,
-                    headers=self.headers
+                    params=_sanitize_params(login_params),
+                    headers=self.headers,
+                    timeout=aiohttp.ClientTimeout(total=20),
                 )
-                results = resp.json()
+                results = await resp.json()
 
                 if results.get("content", {}).get("success") == True:
                     # 更新会话参数
@@ -235,16 +259,21 @@ class QRLoginManager:
             logger.error(f"生成二维码失败: {e}")
             return {'success': False, 'message': f'生成二维码失败: {str(e)}'}
     
-    async def _poll_qrcode_status(self, session: QRLoginSession) -> httpx.Response:
-        """获取二维码扫描状态"""
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+    async def _poll_qrcode_status(self, session: QRLoginSession) -> dict:
+        """获取二维码扫描状态，返回解析后的JSON（aiohttp访问，避免TLS指纹拦截）"""
+        import aiohttp
+        async with aiohttp.ClientSession() as client:
             resp = await client.post(
                 self.api_scan_status,
-                data=session.params,
+                data=_sanitize_params(session.params),
                 cookies=session.cookies,
                 headers=self.headers,
+                timeout=aiohttp.ClientTimeout(total=20),
             )
-            return resp
+            # 合并响应Set-Cookie到会话
+            for k, v in resp.cookies.items():
+                session.cookies[k] = v.value
+            return await resp.json()
 
     async def _monitor_qr_status(self, session_id: str):
         """监控二维码状态"""
@@ -268,8 +297,7 @@ class QRLoginManager:
                     # 轮询二维码状态
                     resp = await self._poll_qrcode_status(session)
                     qrcode_status = (
-                        resp.json()
-                        .get("content", {})
+                        resp.get("content", {})
                         .get("data", {})
                         .get("qrCodeStatus")
                     )
@@ -277,8 +305,7 @@ class QRLoginManager:
                     if qrcode_status == "CONFIRMED":
                         # 登录确认
                         if (
-                            resp.json()
-                            .get("content", {})
+                            resp.get("content", {})
                             .get("data", {})
                             .get("iframeRedirect")
                             is True
@@ -288,8 +315,7 @@ class QRLoginManager:
                             if session.status != 'verification_required':
                                 session.status = 'verification_required'
                                 iframe_url = (
-                                    resp.json()
-                                    .get("content", {})
+                                    resp.get("content", {})
                                     .get("data", {})
                                     .get("iframeRedirectUrl")
                                 )
@@ -305,11 +331,9 @@ class QRLoginManager:
                             # 登录成功
                             session.status = 'success'
 
-                            # 保存Cookie
-                            for k, v in resp.cookies.items():
-                                session.cookies[k] = v
-                                if k == 'unb':
-                                    session.unb = v
+                            # 保存Cookie（响应Cookie已在_poll_qrcode_status中合并进会话）
+                            if 'unb' in session.cookies:
+                                session.unb = session.cookies['unb']
 
                             logger.info(f"扫码登录成功: {session_id}, UNB: {session.unb}")
                             break
@@ -349,6 +373,8 @@ class QRLoginManager:
 
                 except Exception as e:
                     logger.error(f"监控二维码状态异常: {e}")
+                    import traceback
+                    logger.error(f"异常详情: {traceback.format_exc()}")
                     await asyncio.sleep(2)
 
             # 超时处理

@@ -1134,6 +1134,9 @@ async function loadCookies() {
             <button class="btn btn-sm btn-outline-info" onclick="copyCookie('${cookie.id}', '${cookie.value}')" title="复制Cookie">
                 <i class="bi bi-clipboard"></i>
             </button>
+            <button class="btn btn-sm btn-outline-dark" onclick="openX5SecModal('${cookie.id}')" title="x5sec风控验证（滑块）">
+                <i class="bi bi-shield-lock"></i>
+            </button>
             <button class="btn btn-sm btn-outline-danger" onclick="delCookie('${cookie.id}')" title="删除账号">
                 <i class="bi bi-trash"></i>
             </button>
@@ -4947,6 +4950,14 @@ async function getAllItemsFromAccount() {
         })
     });
 
+    // 登录失效（例如服务重启后内存会话被清空），跳转登录页
+    if (response.status === 401) {
+        localStorage.removeItem('auth_token');
+        showToast('登录已失效，请重新登录', 'warning');
+        setTimeout(() => { window.location.href = '/'; }, 800);
+        return;
+    }
+
     if (response.ok) {
         const data = await response.json();
         if (data.success) {
@@ -4996,6 +5007,14 @@ async function getAllItemsFromAccountAll() {
         cookie_id: selectedCookieId
         })
     });
+
+    // 登录失效（例如服务重启后内存会话被清空），跳转登录页
+    if (response.status === 401) {
+        localStorage.removeItem('auth_token');
+        showToast('登录已失效，请重新登录', 'warning');
+        setTimeout(() => { window.location.href = '/'; }, 800);
+        return;
+    }
 
     if (response.ok) {
         const data = await response.json();
@@ -5641,6 +5660,136 @@ function toggleManualInput() {
     document.getElementById('addForm').reset();
     } else {
     manualForm.style.display = 'none';
+    }
+}
+
+// ========================= x5sec 风控验证（滑块）相关函数 =========================
+
+// 打开x5sec风控验证弹窗（手动验证兜底方案）
+async function openX5SecModal(cookieId) {
+    // 获取最近的惩罚链接
+    let punishUrl = '';
+    try {
+    const resp = await fetch(`${apiBase}/cookies/${cookieId}/punish-url`, {
+        headers: { 'Authorization': `Bearer ${authToken}` }
+    });
+    const data = await resp.json();
+    if (data.success) punishUrl = data.punish_url || '';
+    } catch (e) {
+    console.error('获取惩罚链接失败:', e);
+    }
+
+    // 创建弹窗（首次打开时）
+    let modalEl = document.getElementById('x5secModal');
+    if (!modalEl) {
+    modalEl = document.createElement('div');
+    modalEl.id = 'x5secModal';
+    modalEl.className = 'modal fade';
+    modalEl.innerHTML = `
+        <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+            <h5 class="modal-title"><i class="bi bi-shield-lock me-2"></i>x5sec 风控验证</h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+            <div class="alert alert-warning">
+                <strong>账号被闲鱼风控（接口限流/需滑块验证）</strong><br>
+                请在你<u>自己已经打开的浏览器</u>（Chrome/Edge）中完成验证：
+            </div>
+            <ol class="mb-3">
+                <li>点击下方按钮，在你自己浏览器中打开验证链接</li>
+                <li>完成滑块验证</li>
+                <li>按 F12 → Application → Cookies，复制 <code>x5sec</code> 的 Value</li>
+                <li>粘贴到下方输入框并点击保存</li>
+            </ol>
+            <div class="mb-3 d-flex gap-2">
+                <a id="punishUrlLink" href="#" target="_blank" class="btn btn-outline-primary flex-grow-1">
+                <i class="bi bi-box-arrow-up-right me-2"></i>在浏览器中打开验证页面
+                </a>
+                <button type="button" class="btn btn-outline-secondary" onclick="copyPunishUrl()" title="复制验证链接">
+                <i class="bi bi-clipboard"></i>
+                </button>
+            </div>
+            <div class="mb-2">
+                <label class="form-label">x5sec Cookie 值</label>
+                <textarea id="x5secInput" class="form-control" rows="3" placeholder="粘贴 x5sec Cookie 的 Value"></textarea>
+            </div>
+            </div>
+            <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+            <button type="button" class="btn btn-primary" onclick="saveX5SecCookie()">保存并重启账号</button>
+            </div>
+        </div>
+        </div>
+    `;
+    document.body.appendChild(modalEl);
+    }
+
+    const link = modalEl.querySelector('#punishUrlLink');
+    if (punishUrl) {
+    link.href = punishUrl;
+    link.classList.remove('disabled');
+    link.innerHTML = '<i class="bi bi-box-arrow-up-right me-2"></i>打开滑块验证页面';
+    } else {
+    link.href = '#';
+    link.classList.add('disabled');
+    link.innerHTML = '<i class="bi bi-exclamation-circle me-2"></i>暂无验证链接（稍后重试或查看日志）';
+    }
+
+    modalEl._cookieId = cookieId;
+    const input = modalEl.querySelector('#x5secInput');
+    input.value = '';
+
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+    modal.show();
+}
+
+// 复制验证链接
+function copyPunishUrl() {
+    const link = document.getElementById('punishUrlLink');
+    if (!link || !link.href || link.href === '#' || link.href.endsWith('#')) {
+    showToast('暂无验证链接', 'warning');
+    return;
+    }
+    navigator.clipboard.writeText(link.href).then(() => {
+    showToast('验证链接已复制，可在任意浏览器中打开', 'success');
+    }).catch(() => {
+    showToast('复制失败，请手动复制链接', 'danger');
+    });
+}
+
+// 保存x5sec Cookie并重启账号任务
+async function saveX5SecCookie() {
+    const modalEl = document.getElementById('x5secModal');
+    if (!modalEl) return;
+    const cookieId = modalEl._cookieId;
+    const x5sec = document.getElementById('x5secInput').value.trim();
+    if (!x5sec) {
+    showToast('请先填写x5sec值', 'warning');
+    return;
+    }
+
+    try {
+    const resp = await fetch(`${apiBase}/cookies/${cookieId}/x5sec`, {
+        method: 'POST',
+        headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${authToken}`
+        },
+        body: JSON.stringify({ x5sec: x5sec })
+    });
+    const data = await resp.json();
+    if (data.success) {
+        showToast(data.message, 'success');
+        bootstrap.Modal.getInstance(modalEl).hide();
+        setTimeout(() => loadCookies(), 1500);
+    } else {
+        showToast(data.message || '设置失败', 'danger');
+    }
+    } catch (error) {
+    console.error('设置x5sec失败:', error);
+    showToast('设置失败', 'danger');
     }
 }
 

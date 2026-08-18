@@ -105,3 +105,8 @@ keywords_sample.xlsx
 *.tar.gz
 *.rar
 *.7z
+# 专用Chrome配置（含用户Cookie等敏感数据，严禁提交）
+chrome_profile/
+
+# 本地辅助脚本
+*.bat

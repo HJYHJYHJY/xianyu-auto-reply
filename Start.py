@@ -5,6 +5,18 @@
 3. 主协程保持运行
 """
 
+import sys
+
+# Windows 控制台默认使用 GBK 编码，emoji/部分中文会导致 print() 和
+# loguru 控制台输出抛 UnicodeEncodeError（例如商品列表打印 📦 时崩溃）。
+# 在创建任何 loguru handler 之前，统一将 stdout/stderr 重配置为
+# UTF-8 且 errors='replace'，保证任何字符都能正常输出、不会中断流程。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 import os
 import asyncio
 import threading
